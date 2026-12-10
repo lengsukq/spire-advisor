@@ -160,6 +160,9 @@ public sealed class AdvisorLoop : IDisposable
                 }
             },
             server);
+        _settings.ConnectionSummary = () => _client.Connected
+            ? (Labels.Chinese ? "当前连接正常 · " : "Connected · ") + _client.HandshakeLatencyMs + " ms"
+            : (Labels.Chinese ? "未连接 · " : "Offline · ") + _client.Status;
         _autoPlay.OnAutoPaused = msg =>
         {
             _autoPlayWarning = msg;
@@ -364,8 +367,11 @@ public sealed class AdvisorLoop : IDisposable
         _askedOpen = false;
         _askedHash = 0;
         _askedStep = -1;
-        _prevAction = -1;
-        _prevStepId = -1;
+        if (_client.Hello?["session_resumed"]?.GetValue<bool>() != true)
+        {
+            _prevAction = -1;
+            _prevStepId = -1;
+        }
         _shownMapPeek = false;
         _nextScan = 0;
 
@@ -1351,7 +1357,8 @@ public sealed class AdvisorLoop : IDisposable
         if (srv == null)
         {
             _hud.SetQuickActions(null);
-            _hud.SetStatus((zh ? "未连接推理服务（自动重连中）" : "inference server not connected (retrying) ") + _cfg.ServerHost + ":" + _cfg.ServerPort);
+            _hud.SetStatus((zh ? "未连接推理服务（自动重连中）" : "inference server not connected (retrying) ") + _cfg.ServerHost + ":" + _cfg.ServerPort
+                + (string.IsNullOrEmpty(_client.Status) ? "" : " · " + _client.Status));
             return;
         }
 

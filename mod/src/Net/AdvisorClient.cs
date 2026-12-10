@@ -32,6 +32,7 @@ public sealed class AdvisorClient : IDisposable
     private readonly int _port;
     private readonly bool _cloud;
     private readonly string _token;
+    private string? _sessionId;
     public long HandshakeLatencyMs { get; private set; }
     private readonly Thread _thread;
     private readonly object _lock = new object();
@@ -175,12 +176,21 @@ public sealed class AdvisorClient : IDisposable
                         ["op"] = "hello",
                         ["client"] = "SpireAdvisor/" + Entry.Version,
                     };
-                    if (_cloud) helloReq["token"] = _token;
+                    if (_cloud)
+                    {
+                        helloReq["token"] = _token;
+                        helloReq["resume"] = true;
+                        if (!string.IsNullOrEmpty(_sessionId)) helloReq["session_id"] = _sessionId;
+                    }
                     var timer = Stopwatch.StartNew();
                     JsonObject hello = Exchange(s, helloReq, Array.Empty<byte>());
                     HandshakeLatencyMs = timer.ElapsedMilliseconds;
                     if (_cloud && hello["ok"]?.GetValue<bool>() != true)
-                        throw new AuthenticationException("cloud handshake rejected");
+                        throw new AuthenticationException(hello["error"]?.GetValue<string>() == "authentication_failed"
+                            ? "cloud authentication failed" : "cloud handshake rejected");
+                    if (_cloud && hello["server"]?.GetValue<string>() != "advisor/1")
+                        throw new InvalidDataException("unsupported cloud protocol");
+                    if (_cloud) _sessionId = hello["session_id"]?.GetValue<string>();
 
                     // Discard stale pre-connect inference and control requests so CheckReconnect() always
                     // applies Hello's reset_flags and re-syncs saved model selection cleanly.
