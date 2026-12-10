@@ -1,0 +1,33 @@
+services:
+  inference:
+    build:
+      context: .
+      dockerfile: Dockerfile.cloud
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 700m
+    cpus: 0.75
+    pids_limit: 64
+    env_file: ${SPIRE_ENV_FILE:-/opt/spire-advisor-data/cloud.env}
+    ports:
+      - "${SPIRE_BIND_IP:-127.0.0.1}:7091:7091"
+    volumes:
+      - ${SPIRE_DATA_DIR:-/opt/spire-advisor-data}/models:/models:ro
+      - ${SPIRE_DATA_DIR:-/opt/spire-advisor-data}/secrets:/secrets:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1',7091),2).close()"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 120s
+    logging:
+      options:
+        max-size: "5m"
+        max-file: "2"
