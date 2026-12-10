@@ -27,92 +27,6 @@ public readonly struct ModelOption
         Failed = failed;
         IsDread = isDread;
     }
-
-    private void AddConnectionSettings(Control body)
-    {
-        bool zh = Labels.Chinese;
-        AddSectionHeader(body, zh ? "推理服务连接" : "Inference connection");
-        var mode = new OptionButton();
-        mode.AddItem(zh ? "本地 / 私网旧版 TCP" : "Local / private legacy TCP");
-        mode.AddItem(zh ? "云端 TLS" : "Cloud TLS");
-        var host = new LineEdit { PlaceholderText = "localhost / DNS hostname" };
-        var port = new SpinBox { MinValue = 1, MaxValue = 65535, Step = 1 };
-        var token = new LineEdit { Secret = true, PlaceholderText = "Access Token" };
-        var status = MakeLabel(body, "", 12, Hud.Muted);
-        status.AutowrapMode = TextServer.AutowrapMode.WordSmart;
-        body.AddChild(mode);
-        body.AddChild(host);
-        body.AddChild(port);
-        body.AddChild(token);
-        var actions = new HBoxContainer();
-        body.AddChild(actions);
-        var save = MakeButton(actions, zh ? "保存并在重启后生效" : "Save (restart required)", 12,
-            new Color(1f, 1f, 1f, 0.06f), Hud.GoldDim, Hud.Cream);
-        var test = MakeButton(actions, zh ? "测试连接" : "Test connection", 12,
-            new Color(1f, 1f, 1f, 0.06f), Hud.GoldDim, Hud.Cream);
-        void Sync()
-        {
-            mode.Selected = _cfg.IsCloud ? 1 : 0;
-            host.Text = _cfg.ServerHost;
-            port.Value = _cfg.ServerPort;
-            token.Text = _cfg.AccessToken;
-            token.Visible = mode.Selected == 1;
-            status.Text = ConnectionSummary?.Invoke() ?? (zh ? "连接配置" : "Connection configuration");
-        }
-        _refreshers.Add(Sync);
-        mode.ItemSelected += selected =>
-        {
-            token.Visible = selected == 1;
-            if (selected == 1 && port.Value == 47800) port.Value = 7091;
-            if (selected == 0 && port.Value == 7091) port.Value = 47800;
-        };
-        bool Valid()
-        {
-            if (string.IsNullOrWhiteSpace(host.Text) ||
-                (mode.Selected == 1 && string.IsNullOrWhiteSpace(token.Text)))
-            {
-                status.Text = zh ? "请填写服务地址及云端 Token" : "Server address and cloud token required";
-                return false;
-            }
-            return true;
-        }
-        save.Pressed += () =>
-        {
-            if (!Valid()) return;
-            _cfg.ConnectionMode = mode.Selected == 1 ? "cloud" : "local";
-            _cfg.ServerHost = host.Text.Trim();
-            _cfg.ServerPort = (int)port.Value;
-            _cfg.AccessToken = token.Text;
-            NotifyChanged(immediateSave: true);
-            status.Text = zh ? "已保存。请重启游戏切换连接。" : "Saved. Restart the game to switch connection.";
-        };
-        test.Pressed += async () =>
-        {
-            if (!Valid()) return;
-            test.Disabled = true;
-            string h = host.Text.Trim(), secret = token.Text;
-            int p = (int)port.Value;
-            bool cloud = mode.Selected == 1;
-            status.Text = zh ? "连接测试中…" : "Testing connection…";
-            string result = await Task.Run(async () =>
-            {
-                using var client = new AdvisorClient(h, p, cloud, secret);
-                for (int i = 0; i < 80; i++)
-                {
-                    if (client.Connected)
-                        return (zh ? "连接成功 · " : "Connected · ") + client.HandshakeLatencyMs + " ms";
-                    await Task.Delay(100);
-                }
-                return (zh ? "连接失败 · " : "Connection failed · ") + client.Status;
-            });
-            Callable.From(() =>
-            {
-                if (!GodotObject.IsInstanceValid(test)) return;
-                test.Disabled = false;
-                status.Text = result;
-            }).CallDeferred();
-        };
-    }
 }
 
 /// <summary>
@@ -853,6 +767,92 @@ public sealed class SettingsPanel
             _statusLabel.Text = DefaultStatusText();
             _statusLabel.AddThemeColorOverride("font_color", Hud.Muted);
         }
+    }
+
+    private void AddConnectionSettings(Control body)
+    {
+        bool zh = Labels.Chinese;
+        AddSectionHeader(body, zh ? "推理服务连接" : "Inference connection");
+        var mode = new OptionButton();
+        mode.AddItem(zh ? "本地 / 私网旧版 TCP" : "Local / private legacy TCP");
+        mode.AddItem(zh ? "云端 TLS" : "Cloud TLS");
+        var host = new LineEdit { PlaceholderText = "localhost / DNS hostname" };
+        var port = new SpinBox { MinValue = 1, MaxValue = 65535, Step = 1 };
+        var token = new LineEdit { Secret = true, PlaceholderText = "Access Token" };
+        var status = MakeLabel(body, "", 12, Hud.Muted);
+        status.AutowrapMode = TextServer.AutowrapMode.WordSmart;
+        body.AddChild(mode);
+        body.AddChild(host);
+        body.AddChild(port);
+        body.AddChild(token);
+        var actions = new HBoxContainer();
+        body.AddChild(actions);
+        var save = MakeButton(actions, zh ? "保存并在重启后生效" : "Save (restart required)", 12,
+            new Color(1f, 1f, 1f, 0.06f), Hud.GoldDim, Hud.Cream);
+        var test = MakeButton(actions, zh ? "测试连接" : "Test connection", 12,
+            new Color(1f, 1f, 1f, 0.06f), Hud.GoldDim, Hud.Cream);
+        void Sync()
+        {
+            mode.Selected = _cfg.IsCloud ? 1 : 0;
+            host.Text = _cfg.ServerHost;
+            port.Value = _cfg.ServerPort;
+            token.Text = _cfg.AccessToken;
+            token.Visible = mode.Selected == 1;
+            status.Text = ConnectionSummary?.Invoke() ?? (zh ? "连接配置" : "Connection configuration");
+        }
+        _refreshers.Add(Sync);
+        mode.ItemSelected += selected =>
+        {
+            token.Visible = selected == 1;
+            if (selected == 1 && port.Value == 47800) port.Value = 7091;
+            if (selected == 0 && port.Value == 7091) port.Value = 47800;
+        };
+        bool Valid()
+        {
+            if (string.IsNullOrWhiteSpace(host.Text) ||
+                (mode.Selected == 1 && string.IsNullOrWhiteSpace(token.Text)))
+            {
+                status.Text = zh ? "请填写服务地址及云端 Token" : "Server address and cloud token required";
+                return false;
+            }
+            return true;
+        }
+        save.Pressed += () =>
+        {
+            if (!Valid()) return;
+            _cfg.ConnectionMode = mode.Selected == 1 ? "cloud" : "local";
+            _cfg.ServerHost = host.Text.Trim();
+            _cfg.ServerPort = (int)port.Value;
+            _cfg.AccessToken = token.Text;
+            NotifyChanged(immediateSave: true);
+            status.Text = zh ? "已保存。请重启游戏切换连接。" : "Saved. Restart the game to switch connection.";
+        };
+        test.Pressed += async () =>
+        {
+            if (!Valid()) return;
+            test.Disabled = true;
+            string h = host.Text.Trim(), secret = token.Text;
+            int p = (int)port.Value;
+            bool cloud = mode.Selected == 1;
+            status.Text = zh ? "连接测试中…" : "Testing connection…";
+            string result = await Task.Run(async () =>
+            {
+                using var client = new AdvisorClient(h, p, cloud, secret);
+                for (int i = 0; i < 80; i++)
+                {
+                    if (client.Connected)
+                        return (zh ? "连接成功 · " : "Connected · ") + client.HandshakeLatencyMs + " ms";
+                    await Task.Delay(100);
+                }
+                return (zh ? "连接失败 · " : "Connection failed · ") + client.Status;
+            });
+            Callable.From(() =>
+            {
+                if (!GodotObject.IsInstanceValid(test)) return;
+                test.Disabled = false;
+                status.Text = result;
+            }).CallDeferred();
+        };
     }
 
     private void FitToViewport()
