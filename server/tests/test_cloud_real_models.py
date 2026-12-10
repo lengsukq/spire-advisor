@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import unittest
+import weakref
 
 import numpy as np
 import torch
@@ -34,6 +35,35 @@ MANIFEST = {
     (ROOT / "models" / name).is_file() for name in MANIFEST), "official model assets required")
 @unittest.skipUnless(shutil.which("openssl"), "openssl required")
 class RealCloudTest(unittest.TestCase):
+    def test_single_slot_unloads_before_auto_loading(self):
+        torch.set_num_threads(1)
+        registry = parse_registry(ROOT / "models", MANIFEST)
+        previous = []
+        def loader(path):
+            if previous:
+                self.assertIsNone(previous[-1](), "old LoadedModel retained during loading")
+            model = load_model(path, device=torch.device("cpu"))
+            previous.append(weakref.ref(model))
+            return model
+        cache = ModelCache(registry, loader, 1)
+        engine = engine_factory(cache, SILENT)()
+        try:
+            self.assertEqual(engine.selection_mode, "auto")
+            vocab, catalog = engine.model.vocab, engine.model.catalog
+            for i, role in enumerate(("IRONCLAD", "SILENT", "IRONCLAD", "SILENT")):
+                public = role == "IRONCLAD"
+                frame = _pack_obs_frame(vocab_hash=vocab.hash, catalog_hash=catalog.hash,
+                    seats=[(0, vocab.id("character", role), 0)], map_nodes=1, step_id=0,
+                    include_forecast=True, include_calc=True, include_struct_ref=public,
+                    include_public_v2=public)
+                result = engine.infer(req_id=i+1, game=str(i), frame_bytes=frame)
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["model_character"], role)
+                self.assertEqual(len(cache.entries), 1)
+            self.assertEqual(len(previous), 5)
+        finally:
+            engine.close()
+
     def test_tls_two_roles_and_local_parity(self):
         import tempfile
         torch.set_num_threads(1)

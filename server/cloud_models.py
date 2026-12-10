@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
+import gc
 import hashlib
 import hmac
 from pathlib import Path
@@ -84,6 +85,13 @@ class ModelCache:
             raise RuntimeError("unbalanced model lease")
         self.entries[name] = (model, leases - 1)
 
+    def unload(self, name):
+        """Evict an unleased model before allocating a replacement."""
+        if self.entries[name][1]:
+            raise CacheBusy("model is still in use")
+        del self.entries[name]
+        gc.collect()
+
     def maps(self):
         standard, dread = {}, {}
         for name, spec in self.registry.items():
@@ -92,11 +100,48 @@ class ModelCache:
 
 
 def engine_factory(cache, default):
-    from infer import AdvisorEngine
+    from infer import AdvisorEngine, parse_frame
     from ux_guard import UXGuard
     from infer import schema_mod
 
     class CloudEngine(AdvisorEngine):
+        def _target_for_frame(self, frame_bytes, game_mode):
+            # Do not retain LoadedModel references across reload_model().
+            frame = parse_frame(frame_bytes)
+            if not frame.is_obs or frame.elided or frame.n_actions <= 0:
+                raise ValueError("invalid observation")
+            if frame.vocab_hash not in self.model.accepted_vocab_hashes:
+                raise ValueError("unknown observation vocabulary")
+            role = self._extract_frame_character(frame, self.model.vocab)
+            dread = self._extract_frame_is_dread(frame, self.model.vocab, header_game_mode=game_mode)
+            if role is None:
+                return role, None
+            candidates = [(name, spec) for name, spec in cache.registry.items()
+                          if spec.character == role and (dread is None or spec.is_dread == dread)]
+            name = next((n for n, spec in candidates if not spec.is_dread), None)
+            return role, name or (candidates[0][0] if candidates else None)
+
+        def infer(self, **kwargs):
+            if self.model is None:
+                try:
+                    self.model = cache.acquire(default)
+                    self._lease = default
+                    self.ux_guard = UXGuard(self.model.vocab, schema_mod)
+                except Exception:
+                    return {"ok": False, "id": kwargs["req_id"], "error": "model_unavailable"}
+            if self.selection_mode == "auto":
+                role, target = self._target_for_frame(kwargs["frame_bytes"], kwargs.get("game_mode"))
+                if role is not None and target is None:
+                    return {"ok": False, "id": kwargs["req_id"], "error": "model_not_available"}
+                if target is not None and target != self._lease:
+                    try:
+                        self.reload_model(target)
+                    except CacheBusy:
+                        return {"ok": False, "id": kwargs["req_id"], "error": "model_busy"}
+                    except Exception:
+                        return {"ok": False, "id": kwargs["req_id"], "error": "model_unavailable"}
+            return super().infer(**kwargs)
+
         def refresh_character_ckpts(self, **kwargs):
             self.char_ckpts, self.dread_char_ckpts = cache.maps()
             return False
@@ -114,17 +159,45 @@ def engine_factory(cache, default):
                 raise ValueError("model not allowed")
             old = self._lease
             if old != name:
-                new_model = cache.acquire(name)
-                try:
-                    guard = UXGuard(new_model.vocab, schema_mod)
-                except BaseException:
-                    cache.release(name)
-                    raise
+                if cache.capacity == 1:
+                    if cache.entries[old][1] != 1:
+                        raise CacheBusy("other sessions are using the loaded model")
+                    self.games.clear()
+                    self.model = None
+                    self.ux_guard = None
+                    self._lease = None
+                    cache.release(old)
+                    cache.unload(old)
+                    failed = False
+                    try:
+                        new_model = cache.acquire(name)
+                        guard = UXGuard(new_model.vocab, schema_mod)
+                    except Exception:
+                        failed = True
+                    if failed:
+                        # Leave the exception scope before allocating again so
+                        # its traceback cannot retain failed model tensors.
+                        if name in cache.entries:
+                            cache.release(name)
+                            del new_model
+                            cache.unload(name)
+                        self.model = cache.acquire(old)
+                        self._lease = old
+                        self.ux_guard = UXGuard(self.model.vocab, schema_mod)
+                        raise ValueError("model switch failed")
+                else:
+                    new_model = cache.acquire(name)
+                    try:
+                        guard = UXGuard(new_model.vocab, schema_mod)
+                    except BaseException:
+                        cache.release(name)
+                        raise
+                if cache.capacity != 1:
+                    cache.release(old)
                 self.model = new_model
                 self.ux_guard = guard
                 self.games.clear()
                 self._lease = name
-                cache.release(old)
             if self.selection_mode == "manual":
                 self.selected_model = name
             return self.hello()
@@ -137,14 +210,16 @@ def engine_factory(cache, default):
                 self.games.clear()
 
     def create():
-        model = cache.acquire(default)
+        # Reuse the resident model when possible (personal one-slot mode).
+        initial = next(iter(cache.entries), default) if cache.capacity == 1 else default
+        model = cache.acquire(initial)
         try:
             standard, dread = cache.maps()
             engine = CloudEngine.from_loaded_model(model, char_ckpts=standard,
-                dread_char_ckpts=dread, allow_auto_switch=len(cache.registry) > 1)
-            engine._lease = default
+                dread_char_ckpts=dread, allow_auto_switch=True)
+            engine._lease = initial
             return engine
         except BaseException:
-            cache.release(default)
+            cache.release(initial)
             raise
     return create

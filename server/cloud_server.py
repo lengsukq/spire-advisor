@@ -254,7 +254,8 @@ class Handler(socketserver.BaseRequestHandler):
                         if not isinstance(game, str) or not 1 <= len(game) <= 128:
                             error("invalid_game")
                             continue
-                        if op == "infer" and game not in engine.games and len(engine.games) >= server.max_games:
+                        if (op == "infer" and server.max_games != 1 and
+                                game not in engine.games and len(engine.games) >= server.max_games):
                             error("game_limit")
                             continue
                     if not server.inference.acquire(timeout=5):
@@ -262,6 +263,8 @@ class Handler(socketserver.BaseRequestHandler):
                         continue
                     started = time.monotonic()
                     try:
+                        if op == "infer" and server.max_games == 1 and game not in engine.games:
+                            engine.games.clear()
                         result = engine.handle_request(header, frame)
                     except Exception:
                         result = {"ok": False, "error": "request_failed"}
@@ -323,7 +326,8 @@ def main():
                      context, accounts, factory, registry,
                      max_connections=int(os.environ.get("SPIRE_MAX_CONNECTIONS", "8")),
                      idle_seconds=int(os.environ.get("SPIRE_IDLE_SECONDS", "120")),
-                     max_games=int(os.environ.get("SPIRE_MAX_GAMES", "4"))) as server:
+                     max_games=int(os.environ.get("SPIRE_MAX_GAMES", "4")),
+                     resume_capacity=0 if cache.capacity == 1 else 2) as server:
         if os.environ.get("SPIRE_ADMIN_HASH_FILE"):
             from cloud_runtime import AccountDB
             from cloud_admin import start_admin

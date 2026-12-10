@@ -108,8 +108,8 @@ class TransportTests(unittest.TestCase):
                                          "operation_not_allowed")
                         self.assertEqual(call(alice, op="select_model", model="../bad.pt")["error"],
                                          "model_not_available")
-                        self.assertEqual(call(alice, op="infer", game="other", id=3)["error"],
-                                         "game_limit")
+                        self.assertEqual(call(alice, op="infer", game="other", id=3)["count"], 1)
+                        self.assertEqual(call(alice, op="infer", game="same", id=4)["count"], 1)
                         self.assertTrue(call(alice, op="reset", game="same")["ok"])
                         self.assertEqual(call(bob, op="infer", game="same", id=2)["count"], 2)
                 finally:
