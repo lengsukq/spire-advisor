@@ -127,7 +127,7 @@ public sealed class AdvisorLoop : IDisposable
         _scanner = new Scanner(frames);
         _autoPlay = new AutoPlay(cfg);
         RefreshBackgroundGuard();
-        _client = new AdvisorClient(cfg.ServerHost, cfg.ServerPort);
+        _client = new AdvisorClient(cfg.ServerHost, cfg.ServerPort, cfg.IsCloud, cfg.AccessToken);
         _highlightKey = ParseKeyOrDefault(cfg.HighlightKey, Key.F6);
         _detailKey = ParseKeyOrDefault(cfg.DetailKey, Key.F7);
         _toggleKey = ParseKeyOrDefault(cfg.ToggleKey, Key.F8);
