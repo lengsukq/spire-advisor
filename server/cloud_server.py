@@ -1,13 +1,14 @@
 """Authenticated TLS transport for the original SpireAdvisor engine.
 
-Phase 1: one trusted, administrator-selected checkpoint shared by isolated
-connection-local engines. No client-controlled checkpoint loading.
+Trusted, manifest-selected checkpoints shared by isolated connection-local
+engines. No client-controlled checkpoint loading.
 """
 from __future__ import annotations
 
 import hashlib
 import hmac
 import json
+from contextlib import nullcontext
 import logging
 import os
 import socket
@@ -18,6 +19,8 @@ import time
 from pathlib import Path
 
 from protocol import decode_request, encode_response, read_message, write_message, WireError
+from cloud_runtime import Runtime
+from cloud_resume import ResumeStore
 
 LOG = logging.getLogger("spire.cloud")
 OPS = frozenset(("hello", "infer", "reset", "list_models", "select_model"))
@@ -54,21 +57,40 @@ class Accounts:
         self.lock = threading.Lock()
         self.active = {}
         self.buckets = {}
+        self.rules = {name: (True, connections, rate, burst) for name in hashes}
+
+    def reload(self, rows):
+        with self.lock:
+            self.hashes = {name: row["digest"] for name,row in rows.items()}
+            self.rules = {name: (bool(row["enabled"]), row["connections"], row["rate"], row["burst"])
+                          for name,row in rows.items()}
+            self.buckets.clear()
+
+    def enabled(self, account):
+        with self.lock:
+            return self.rules.get(account, (False,0,0,0))[0]
+
+    def valid_session(self, account, digest):
+        with self.lock:
+            expected = self.hashes.get(account)
+            return bool(expected and self.rules[account][0] and hmac.compare_digest(expected, digest))
 
     def authenticate(self, token):
         if not isinstance(token, str) or not 32 <= len(token) <= 512:
             return None
         digest = hashlib.sha256(token.encode()).hexdigest()
         match = None
-        for name, expected in self.hashes.items():
-            if hmac.compare_digest(digest, expected):
-                match = name
+        with self.lock:
+            for name, expected in self.hashes.items():
+                if hmac.compare_digest(digest, expected) and self.rules[name][0]:
+                    match = name
         return match
 
     def enter(self, account):
         with self.lock:
             count = self.active.get(account, 0)
-            if count >= self.limit:
+            enabled, limit, _, _ = self.rules.get(account, (False,0,0,0))
+            if not enabled or count >= limit:
                 return False
             self.active[account] = count + 1
             return True
@@ -80,8 +102,11 @@ class Accounts:
     def consume(self, account):
         with self.lock:
             now = time.monotonic()
-            credits, last = self.buckets.get(account, (self.burst, now))
-            credits = min(self.burst, credits + (now - last) * self.rate)
+            enabled, _, rate, burst = self.rules.get(account, (False,0,0,0))
+            if not enabled:
+                return False
+            credits, last = self.buckets.get(account, (burst, now))
+            credits = min(burst, credits + (now - last) * rate)
             allowed = credits >= 1
             self.buckets[account] = (credits - int(allowed), now)
             return allowed
@@ -92,13 +117,18 @@ class CloudServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
     def __init__(self, address, context, accounts, engine_factory,
-                 model_id, max_connections=8, idle_seconds=120, max_games=4):
+                 model_id, max_connections=8, idle_seconds=120, max_games=4, legacy=False,
+                 resume_capacity=2, resume_ttl=30):
         self.context = context
         self.accounts = accounts
         self.engine_factory = engine_factory
-        self.model_id = model_id
+        self.model_ids = {model_id} if isinstance(model_id, str) else model_id
         self.idle_seconds = idle_seconds
         self.max_games = max_games
+        self.max_connections = max_connections
+        self.legacy = legacy
+        self.resumes = ResumeStore(resume_capacity, resume_ttl)
+        self.runtime = Runtime()
         self.slots = threading.BoundedSemaphore(max_connections)
         # Serialize all accesses to the shared LoadedModel, including lazy caches.
         self.inference = threading.Lock()
@@ -123,14 +153,27 @@ class CloudServer(socketserver.ThreadingTCPServer):
     def handle_error(self, request, client_address):
         LOG.warning("connection failed")
 
+    def service_actions(self):
+        if self.inference.acquire(blocking=False):
+            try:
+                self.resumes.expire(self.accounts.valid_session)
+            finally:
+                self.inference.release()
+
 
 class Handler(socketserver.BaseRequestHandler):
     def handle(self):
         server = self.server
         account = None
+        engine = None
+        session = None
+        resume_id = None
+        digest = ""
+        handshake_ok = False
         try:
             self.request.settimeout(8)
-            with server.context.wrap_socket(self.request, server_side=True) as sock:
+            with (nullcontext(self.request) if server.legacy else
+                  server.context.wrap_socket(self.request, server_side=True)) as sock:
                 def receive(seconds):
                     raw = read_message(DeadlineReader(sock, seconds), max_bytes=MAX_REQUEST)
                     return None if raw is None else decode_request(raw)
@@ -143,7 +186,10 @@ class Handler(socketserver.BaseRequestHandler):
                 if first is None:
                     return
                 header, frame = first
-                candidate = server.accounts.authenticate(header.pop("token", None))
+                credential = header.pop("token", None)
+                candidate = "private-legacy" if server.legacy else server.accounts.authenticate(credential)
+                digest = hashlib.sha256(credential.encode()).hexdigest() if isinstance(credential, str) else ""
+                del credential
                 if header.get("op") != "hello" or frame or candidate is None:
                     send({"ok": False, "error": "authentication_failed"})
                     return
@@ -151,10 +197,30 @@ class Handler(socketserver.BaseRequestHandler):
                     send({"ok": False, "error": "connection_limit"})
                     return
                 account = candidate
-                with server.inference:
-                    engine = server.engine_factory()
+                session = server.runtime.open(account, sock)
+                if not server.inference.acquire(timeout=5):
+                    send({"ok": False, "error": "server_busy"})
+                    return
+                try:
+                    server.resumes.expire(server.accounts.valid_session)
+                    if not server.legacy and header.get("resume") is True:
+                        engine = server.resumes.take(header.get("session_id"), account, digest)
+                        resume_id = server.resumes.new_id()
+                    resumed = engine is not None
+                    if engine is None:
+                        engine = server.engine_factory()
                     hello = engine.handle_request(header, frame)
+                    if resume_id is not None:
+                        hello.update(session_id=resume_id, session_resumed=resumed)
+                except Exception:
+                    hello = {"ok": False, "error": "model_unavailable"}
+                finally:
+                    server.inference.release()
                 send(hello)
+                if not hello.get("ok"):
+                    return
+                handshake_ok = True
+                server.runtime.update(session, hello)
                 while True:
                     item = receive(server.idle_seconds)
                     if item is None:
@@ -162,6 +228,9 @@ class Handler(socketserver.BaseRequestHandler):
                     header, frame = item
                     op = header.get("op")
                     req_id = header.get("id")
+                    if not (server.accounts.enabled(account) if server.legacy else
+                            server.accounts.valid_session(account, digest)):
+                        return
 
                     def error(code):
                         result = {"ok": False, "error": code}
@@ -177,7 +246,7 @@ class Handler(socketserver.BaseRequestHandler):
                         continue
                     if op == "select_model":
                         selector = header.get("model")
-                        if not isinstance(selector, str) or selector not in ("auto", server.model_id):
+                        if not isinstance(selector, str) or (selector != "auto" and selector not in server.model_ids):
                             error("model_not_available")
                             continue
                     if op in ("infer", "reset"):
@@ -201,49 +270,91 @@ class Handler(socketserver.BaseRequestHandler):
                     finally:
                         server.inference.release()
                     if op == "infer":
-                        LOG.info("infer duration_ms=%.1f ok=%s", (time.monotonic()-started)*1000,
+                        elapsed = (time.monotonic()-started)*1000
+                        server.runtime.record(elapsed, bool(result.get("ok")))
+                        LOG.info("infer duration_ms=%.1f ok=%s", elapsed,
                                  bool(result.get("ok")))
+                        if not result.get("ok"):
+                            server.runtime.event("inference_error", str(result.get("error", "request_failed"))[:64]
+                                if result.get("error") in ("reset_flags_mismatch", "request_failed") else "inference_failed")
+                    server.runtime.update(session, result)
                     send(result)
         except (OSError, WireError, ValueError, RecursionError):
             LOG.info("connection closed")
         finally:
+            if session is not None:
+                server.runtime.close(session)
+            if engine is not None and hasattr(engine, "close"):
+                with server.inference:
+                    if handshake_ok and resume_id is not None and server.accounts.valid_session(account, digest):
+                        server.resumes.put(resume_id, account, digest, engine)
+                    else:
+                        engine.close()
             if account is not None:
                 server.accounts.leave(account)
 
 
 def main():
     import torch
-    from infer import AdvisorEngine, load_model
+    from infer import load_model
+    from cloud_models import ModelCache, parse_registry, engine_factory
 
     logging.basicConfig(level=logging.INFO)
     torch.set_num_threads(1)
     torch.set_num_interop_threads(1)
     root = Path(os.environ.get("SPIRE_MODELS_DIR", "/models")).resolve()
     name = os.environ["SPIRE_MODEL"]
-    if Path(name).name != name or not name.endswith(".pt"):
-        raise ValueError("SPIRE_MODEL must be a checkpoint filename")
-    path = (root / name).resolve(strict=True)
-    if not path.is_relative_to(root) or not path.is_file():
-        raise ValueError("checkpoint outside model directory")
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(chunk)
-    if not hmac.compare_digest(digest.hexdigest(), os.environ["SPIRE_MODEL_SHA256"]):
-        raise ValueError("checkpoint integrity check failed")
-    accounts = Accounts(json.loads(Path(os.environ["SPIRE_ACCOUNTS_FILE"]).read_text()))
+    manifest = json.loads(Path(os.environ["SPIRE_MODEL_MANIFEST"]).read_text())
+    registry = parse_registry(root, manifest)
+    if name not in registry:
+        raise ValueError("default model not in manifest")
+    bootstrap = json.loads(Path(os.environ["SPIRE_ACCOUNTS_FILE"]).read_text())
+    accounts = Accounts(bootstrap)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(os.environ["SPIRE_TLS_CERT"], os.environ["SPIRE_TLS_KEY"])
-    model = load_model(path, device=torch.device("cpu"), weights="ema")
-
-    def factory():
-        return AdvisorEngine.from_loaded_model(model, allow_auto_switch=False)
+    cache = ModelCache(registry, lambda path: load_model(path, device=torch.device("cpu"), weights="ema"),
+                       int(os.environ.get("SPIRE_CACHE_MODELS", "2")))
+    cache.acquire(name)
+    cache.release(name)
+    factory = engine_factory(cache, name)
 
     with CloudServer(("0.0.0.0", int(os.environ.get("SPIRE_PORT", "7091"))),
-                     context, accounts, factory, name) as server:
+                     context, accounts, factory, registry,
+                     max_connections=int(os.environ.get("SPIRE_MAX_CONNECTIONS", "8")),
+                     idle_seconds=int(os.environ.get("SPIRE_IDLE_SECONDS", "120")),
+                     max_games=int(os.environ.get("SPIRE_MAX_GAMES", "4"))) as server:
+        if os.environ.get("SPIRE_ADMIN_HASH_FILE"):
+            from cloud_runtime import AccountDB
+            from cloud_admin import start_admin
+            db = AccountDB(os.environ.get("SPIRE_DB", "/data/cloud.sqlite3"), bootstrap)
+            accounts.reload(db.rows())
+            from cloud_registry_admin import RegistryAdmin
+            manager = RegistryAdmin(root, os.environ["SPIRE_MODEL_MANIFEST"], cache, server.inference, name)
+            start_admin(server, db, cache, manager)
+        legacy = None
+        if os.environ.get("SPIRE_LEGACY_ENABLED") == "1":
+            import ipaddress
+            addr = ipaddress.ip_address(os.environ["SPIRE_LEGACY_BIND_IP"])
+            approved = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+                        "100.64.0.0/10", "127.0.0.0/8", "fc00::/7", "::1/128")
+            if not any(addr in ipaddress.ip_network(network) for network in approved):
+                raise ValueError("legacy requires an explicitly private/VPN bind IP")
+            legacy = CloudServer(("0.0.0.0", 47800), None,
+                Accounts({"private-legacy": "0"*64}, connections=2), factory, registry,
+                max_connections=2, legacy=True, resume_capacity=0)
+            legacy.inference = server.inference
+            legacy.runtime = server.runtime
+            threading.Thread(target=legacy.serve_forever, daemon=True).start()
         LOG.info("TLS inference ready")
-        server.serve_forever()
+        try:
+            server.serve_forever()
+        finally:
+            if legacy is not None:
+                legacy.shutdown()
+                legacy.server_close()
+            with server.inference:
+                server.resumes.clear()
 
 
 if __name__ == "__main__":

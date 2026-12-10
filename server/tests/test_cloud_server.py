@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -49,6 +50,9 @@ class AccountsTests(unittest.TestCase):
 class FakeEngine:
     def __init__(self):
         self.games = {}
+
+    def close(self):
+        self.games.clear()
 
     def handle_request(self, header, frame):
         op = header["op"]
@@ -111,6 +115,46 @@ class TransportTests(unittest.TestCase):
                 finally:
                     server.shutdown()
                     worker.join(timeout=3)
+
+    def test_resume_store_binding_and_expiration(self):
+        from cloud_resume import ResumeStore
+        store = ResumeStore(capacity=1, ttl=1)
+        engine = FakeEngine()
+        engine.games["test"] = 1
+        ident = store.new_id()
+        store.put(ident, "alice", "a"*64, engine)
+        self.assertIsNone(store.take(ident, "bob", "a"*64))
+        self.assertIsNone(store.take(ident, "alice", "b"*64))
+        self.assertIs(store.take(ident, "alice", "a"*64), engine)
+        store.put(ident, "alice", "a"*64, engine)
+        store.expire(lambda account, digest: False)
+        self.assertEqual(engine.games, {})
+        self.assertEqual(len(store.entries), 0)
+
+    def test_legacy_connection_isolation(self):
+        accounts = Accounts({"private-legacy":"0"*64},connections=2)
+        with CloudServer(("127.0.0.1",0),None,accounts,FakeEngine,"model.pt",
+                         legacy=True,resume_capacity=0) as server:
+            worker=threading.Thread(target=server.serve_forever,daemon=True)
+            worker.start()
+            def call(sock, **header):
+                write_message(sock,encode_request(header))
+                return json.loads(read_message(sock))
+            try:
+                with socket.create_connection(server.server_address,timeout=3) as a, socket.create_connection(server.server_address,timeout=3) as b:
+                    self.assertTrue(call(a,op="hello")["ok"])
+                    self.assertTrue(call(b,op="hello")["ok"])
+                    self.assertEqual(call(a,op="infer",game="same",id=1)["count"],1)
+                    self.assertEqual(call(a,op="infer",game="same",id=2)["count"],2)
+                    self.assertEqual(call(b,op="infer",game="same",id=1)["count"],1)
+                    self.assertEqual(call(b,op="reload",ckpt="/etc/passwd")["error"],"operation_not_allowed")
+                for _ in range(30):
+                    if not server.runtime.list_sessions(): break
+                    time.sleep(.01)
+                self.assertEqual(server.runtime.list_sessions(),[])
+            finally:
+                server.shutdown()
+                worker.join(timeout=3)
 
 
 if __name__ == "__main__":
