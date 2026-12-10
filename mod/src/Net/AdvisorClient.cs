@@ -59,6 +59,9 @@ public sealed class AdvisorClient : IDisposable
         private set => _hello = value;
     }
 
+    public bool MatchesEndpoint(string host, int port, bool cloud, string token) =>
+        _host == host && _port == port && _cloud == cloud && (!cloud || _token == token);
+
     public AdvisorClient(string host, int port, bool cloud = false, string token = "")
     {
         _host = host;

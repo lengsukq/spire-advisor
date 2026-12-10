@@ -93,6 +93,7 @@ public sealed class SettingsPanel
     /// <summary>Invoked when Settings opens or the user clicks Refresh to hot-scan models/.</summary>
     public Action? RefreshModelsRequested;
     public Func<string>? ConnectionSummary;
+    public Action? ConnectionChanged;
 
     public bool Visible => _layer.Visible;
 
@@ -242,7 +243,7 @@ public sealed class SettingsPanel
         _modelEmptyLabel = MakeLabel(body, zh ? "模型目录暂无 .pt 文件，请放入权重后点击「刷新列表」" : "No .pt files found; add weights and click Refresh", 12, Hud.Muted);
         _modelEmptyLabel.Visible = false;
 
-        // Connection configuration is saved explicitly and applied on next game launch.
+        // Connection configuration is saved explicitly and applied immediately.
         AddConnectionSettings(body);
 
         // ---- Section 1: Quick Toggles ----
@@ -284,6 +285,8 @@ public sealed class SettingsPanel
             HBoxContainer srvRow = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
             srvRow.AddThemeConstantOverride("separation", (int)(6 * _scale));
             body.AddChild(srvRow);
+            _refreshers.Add(() => srvRow.Visible = !_cfg.IsCloud);
+            srvRow.Visible = !_cfg.IsCloud;
 
             AddTogglePill(srvRow, zh ? "自动启停本地服务" : "Auto Server",
                 () => _cfg.AutoManageServer,
@@ -644,6 +647,9 @@ public sealed class SettingsPanel
         {
             _modelBtns[i].Visible = false;
         }
+        _modelEmptyLabel.Text = _cfg.IsCloud
+            ? (Labels.Chinese ? "等待云端模型列表 · 请检查连接" : "Waiting for cloud model list")
+            : (Labels.Chinese ? "模型目录暂无 .pt 文件，请放入权重后点击「刷新列表」" : "No .pt files found; add weights and click Refresh");
         _modelEmptyLabel.Visible = models.Count == 0;
     }
 
@@ -787,7 +793,7 @@ public sealed class SettingsPanel
         body.AddChild(token);
         var actions = new HBoxContainer();
         body.AddChild(actions);
-        var save = MakeButton(actions, zh ? "保存并在重启后生效" : "Save (restart required)", 12,
+        var save = MakeButton(actions, zh ? "保存并立即连接" : "Save & connect", 12,
             new Color(1f, 1f, 1f, 0.06f), Hud.GoldDim, Hud.Cream);
         var test = MakeButton(actions, zh ? "测试连接" : "Test connection", 12,
             new Color(1f, 1f, 1f, 0.06f), Hud.GoldDim, Hud.Cream);
@@ -824,8 +830,10 @@ public sealed class SettingsPanel
             _cfg.ServerHost = host.Text.Trim();
             _cfg.ServerPort = (int)port.Value;
             _cfg.AccessToken = token.Text;
+            ConnectionChanged?.Invoke();
             NotifyChanged(immediateSave: true);
-            status.Text = zh ? "已保存。请重启游戏切换连接。" : "Saved. Restart the game to switch connection.";
+            RefreshFromConfig();
+            status.Text = zh ? "已保存，连接设置立即生效。" : "Saved. Connection settings applied live.";
         };
         test.Pressed += async () =>
         {
@@ -834,6 +842,13 @@ public sealed class SettingsPanel
             string h = host.Text.Trim(), secret = token.Text;
             int p = (int)port.Value;
             bool cloud = mode.Selected == 1;
+            if (h == _cfg.ServerHost && p == _cfg.ServerPort && cloud == _cfg.IsCloud &&
+                (!cloud || secret == _cfg.AccessToken) && ConnectionSummary != null)
+            {
+                status.Text = ConnectionSummary();
+                test.Disabled = false;
+                return;
+            }
             status.Text = zh ? "连接测试中…" : "Testing connection…";
             string result = await Task.Run(async () =>
             {
