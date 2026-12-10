@@ -775,7 +775,7 @@ public sealed class SettingsPanel
         AddSectionHeader(body, zh ? "推理服务连接" : "Inference connection");
         var mode = new OptionButton();
         mode.AddItem(zh ? "本地 / 私网旧版 TCP" : "Local / private legacy TCP");
-        mode.AddItem(zh ? "云端 TLS" : "Cloud TLS");
+        mode.AddItem(zh ? "云端（IP / 域名）" : "Cloud (IP / hostname)");
         var host = new LineEdit { PlaceholderText = "localhost / DNS hostname" };
         var port = new SpinBox { MinValue = 1, MaxValue = 65535, Step = 1 };
         var token = new LineEdit { Secret = true, PlaceholderText = "Access Token" };
@@ -838,7 +838,7 @@ public sealed class SettingsPanel
             string result = await Task.Run(async () =>
             {
                 using var client = new AdvisorClient(h, p, cloud, secret);
-                for (int i = 0; i < 80; i++)
+                for (int i = 0; i < 220; i++)
                 {
                     if (client.Connected)
                         return (zh ? "连接成功 · " : "Connected · ") + client.HandshakeLatencyMs + " ms";

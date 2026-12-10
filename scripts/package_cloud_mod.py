@@ -11,7 +11,7 @@ def main():
         raise SystemExit("Build mod/SpireAdvisor.csproj in Release first")
     dist = root / "dist"
     dist.mkdir(exist_ok=True)
-    output = dist / "SpireAdvisor-Cloud-v1.8.0-dev.zip"
+    output = dist / "SpireAdvisor-Cloud-v1.8.0-ip.zip"
     files = {"SpireAdvisor.dll": dll,
              "SpireAdvisor.json": root / "mod/SpireAdvisor.json",
              "LICENSE": root / "LICENSE",

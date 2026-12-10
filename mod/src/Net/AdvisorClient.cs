@@ -154,13 +154,14 @@ public sealed class AdvisorClient : IDisposable
                     using NetworkStream network = tcp.GetStream();
                     network.ReadTimeout = 90000;
                     network.WriteTimeout = 10000;
-                    using SslStream? tls = _cloud ? new SslStream(network, leaveInnerStreamOpen: true) : null;
+                    using SslStream? tls = _cloud ? new SslStream(network, leaveInnerStreamOpen: true,
+                        (_, certificate, _, errors) => CloudTlsTrust.Validate(_host.Trim(), certificate, errors)) : null;
                     if (tls != null)
                     {
                         if (string.IsNullOrWhiteSpace(_token))
                             throw new AuthenticationException("cloud access token required");
                         using CancellationTokenSource tlsCts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
-                        tlsCts.CancelAfter(8000);
+                        tlsCts.CancelAfter(15000);
                         tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
                         {
                             TargetHost = _host.Trim(),
